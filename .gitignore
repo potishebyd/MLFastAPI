@@ -2,3 +2,5 @@
 __pycache__/
 *.py[cod]
 models/*.joblib
+models/training_history.json
+.pytest_cache/

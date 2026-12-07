@@ -1,6 +1,6 @@
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.linear_model import LogisticRegression
-from sklearn.metrics import accuracy_score, f1_score
+from sklearn.metrics import accuracy_score, f1_score, roc_auc_score
 from sklearn.pipeline import Pipeline
 
 from schemas import TrainingConfigChurn
@@ -51,4 +51,8 @@ def train_and_evaluate(
         "accuracy": float(accuracy_score(y_test, predictions)),
         "f1": float(f1_score(y_test, predictions, pos_label=1, zero_division=0)),
     }
+    if y_test.nunique() == 2:
+        metrics["roc_auc"] = float(roc_auc_score(
+            y_test, pipeline.predict_proba(X_test)[:, list(pipeline.classes_).index(1)]
+        ))
     return pipeline, metrics

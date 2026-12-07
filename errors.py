@@ -34,10 +34,12 @@ def error_docs(description: str, examples: dict | None = None) -> dict:
 def register_error_handlers(app: FastAPI) -> None:
     @app.exception_handler(ServiceError)
     async def service_error_handler(request: Request, error: ServiceError):
+        logger.warning("request_failed path=%s status=%d code=%s", request.url.path, error.status_code, error.code)
         return error_response(error.status_code, error.code, error.message, error.details)
 
     @app.exception_handler(HTTPException)
     async def http_error_handler(request: Request, error: HTTPException):
+        logger.warning("http_error path=%s status=%d", request.url.path, error.status_code)
         message = error.detail if isinstance(error.detail, str) else "Ошибка HTTP-запроса"
         details = None if isinstance(error.detail, str) else error.detail
         return error_response(
@@ -46,6 +48,7 @@ def register_error_handlers(app: FastAPI) -> None:
 
     @app.exception_handler(RequestValidationError)
     async def validation_error_handler(request: Request, error: RequestValidationError):
+        logger.warning("request_validation_failed path=%s errors=%d", request.url.path, len(error.errors()))
         # Exclude raw inputs and ctx: they may contain NaN or non-JSON exceptions.
         details = [
             {"location": list(item["loc"]), "type": item["type"], "message": item["msg"]}

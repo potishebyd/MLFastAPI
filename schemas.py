@@ -1,12 +1,19 @@
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, JsonValue
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, JsonValue
 
 
 class ErrorResponse(BaseModel):
     code: str = Field(description="Машинный код ошибки")
     message: str = Field(description="Понятное описание ошибки")
     details: JsonValue = Field(default=None, description="Дополнительные сведения или null")
+
+
+class HealthResponse(BaseModel):
+    status: Literal["ok", "degraded"]
+    model_available: bool
+    dataset_loaded: bool
+    dataset_row_count: int = Field(ge=0)
 
 
 class FeatureVectorChurn(BaseModel):
@@ -52,3 +59,22 @@ class TrainingConfigChurn(BaseModel):
     hyperparameters: dict[str, JsonValue] = Field(
         default_factory=dict, description="Параметры конструктора выбранного классификатора"
     )
+
+
+class TrainingMetricsChurn(BaseModel):
+    accuracy: float = Field(ge=0, le=1, allow_inf_nan=False)
+    f1: float = Field(ge=0, le=1, allow_inf_nan=False)
+    roc_auc: float | None = Field(default=None, ge=0, le=1, allow_inf_nan=False)
+
+
+class TrainingRecordChurn(BaseModel):
+    timestamp: AwareDatetime
+    model_type: Literal["logreg", "random_forest"]
+    hyperparameters: dict[str, JsonValue]
+    metrics: TrainingMetricsChurn
+
+
+class ModelMetricsResponseChurn(BaseModel):
+    latest: TrainingRecordChurn | None
+    history: list[TrainingRecordChurn]
+    total: int = Field(ge=0, description="Число записей после фильтрации, до применения limit")

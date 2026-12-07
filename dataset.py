@@ -1,4 +1,5 @@
 import csv
+import logging
 from pathlib import Path
 
 from pydantic import ValidationError
@@ -6,10 +7,12 @@ from pydantic import ValidationError
 from schemas import DatasetRowChurn
 
 DATASET_PATH = Path(__file__).resolve().parent / "data" / "churn_dataset.csv"
+logger = logging.getLogger(__name__)
 
 
 def load_dataset(path: Path = DATASET_PATH) -> list[dict]:
     """Read the CSV and validate each row before storing it as a dictionary."""
+    logger.info("dataset_load_started path=%s", path)
     rows = []
     with path.open(encoding="utf-8-sig", newline="") as file:
         reader = csv.DictReader(file)
@@ -34,6 +37,7 @@ def load_dataset(path: Path = DATASET_PATH) -> list[dict]:
             if validated.churn not in (0, 1):
                 raise ValueError(f"churn должен быть 0 или 1 в строке CSV {line_number}")
             rows.append(validated.model_dump())
+    logger.info("dataset_loaded rows=%d columns=%d", len(rows), len(DatasetRowChurn.model_fields))
     return rows
 
 

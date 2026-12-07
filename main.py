@@ -1,6 +1,10 @@
 import logging
+import sys
+from time import perf_counter
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
+from threading import Lock
+from typing import Literal
 
 from fastapi import Body, Depends, FastAPI, Query
 
@@ -11,20 +15,44 @@ from schemas import DatasetRowChurn, FeatureVectorChurn, PredictionResponseChurn
 from inference import predict_churn
 from training import train_and_evaluate
 from model_storage import ChurnModelBundle, load_churn_model, save_churn_model
+from schemas import HealthResponse, ModelMetricsResponseChurn, TrainingRecordChurn
+from training_history import append_training_record, load_training_history
+
+_training_save_lock = Lock()
+logger = logging.getLogger(__name__)
+
+
+def check_dataset() -> tuple[bool, int]:
+    try:
+        rows = load_dataset()
+        return bool(rows), len(rows)
+    except (OSError, ValueError):
+        logger.exception("dataset_unavailable")
+        return False, 0
 
 
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(name)s %(message)s",
+        stream=sys.stdout,
+    )
+    logger.info("service_starting")
     app.state.model_bundle = None
     app.state.model_load_error = None
     try:
         app.state.model_bundle = load_churn_model()
+        logger.info("model_loaded model_type=%s", app.state.model_bundle.model_type)
     except FileNotFoundError:
-        pass
+        logger.info("model_not_found training_required=true")
     except Exception:
         logging.getLogger(__name__).exception("Не удалось загрузить churn модель")
         app.state.model_load_error = "Не удалось загрузить сохранённую модель; запустите обучение заново"
+    loaded, count = check_dataset()
+    logger.info("service_started model_available=%s dataset_loaded=%s dataset_rows=%d", app.state.model_bundle is not None, loaded, count)
     yield
+    logger.info("service_stopped")
 
 
 app = FastAPI(lifespan=lifespan, responses={
@@ -34,6 +62,28 @@ app = FastAPI(lifespan=lifespan, responses={
 register_error_handlers(app)
 app.state.model_bundle = None
 app.state.model_load_error = None
+
+
+@app.get(
+    "/health",
+    response_model=HealthResponse,
+    summary="Состояние сервиса, модели и датасета",
+    description=(
+        "Проверяет чтение и валидацию CSV при каждом вызове. "
+        "Пустой или недоступный датасет считается незагруженным. "
+        "HTTP 200 означает, что сервис работает; status=degraded означает, "
+        "что модель или датасет недоступны. Обучение остаётся доступным без модели."
+    ),
+)
+def health() -> HealthResponse:
+    dataset_loaded, count = check_dataset()
+    model_available = app.state.model_bundle is not None
+    return HealthResponse(
+        status="ok" if model_available and dataset_loaded else "degraded",
+        model_available=model_available,
+        dataset_loaded=dataset_loaded,
+        dataset_row_count=count,
+    )
 
 
 @app.get(
@@ -115,6 +165,8 @@ def predict(
         },
     ),
 ) -> PredictionResponseChurn | list[PredictionResponseChurn]:
+    started = perf_counter()
+    logger.info("predict_requested clients=%d", len(features) if isinstance(features, list) else 1)
     if isinstance(features, list) and not features:
         raise ServiceError(422, "EMPTY_CLIENT_LIST", "Список клиентов не должен быть пустым")
     bundle = app.state.model_bundle
@@ -129,6 +181,7 @@ def predict(
     except ValueError as error:
         logging.getLogger(__name__).exception("Ошибка предсказания модели")
         raise ServiceError(422, "PREDICTION_ERROR", "Не удалось получить прогноз по переданным признакам") from error
+    logger.info("predict_completed clients=%d duration_ms=%.2f", len(clients), (perf_counter() - started) * 1000)
     return predictions if isinstance(features, list) else predictions[0]
 
 
@@ -166,10 +219,18 @@ def get_split_info(rows: list[dict] = Depends(get_dataset)) -> dict:
         raise ServiceError(422, "DATA_PREPARATION_ERROR", "Не удалось разделить датасет; проверьте данные и распределение классов") from error
 
 
+def get_training_history() -> list[TrainingRecordChurn]:
+    try:
+        return load_training_history()
+    except (OSError, ValueError) as error:
+        logging.getLogger(__name__).exception("Не удалось прочитать историю обучений")
+        raise ServiceError(500, "HISTORY_READ_ERROR", "Не удалось прочитать историю обучений") from error
+
+
 @app.post(
     "/model/train",
     summary="Обучить выбранную модель churn",
-    description="Без тела запроса используется logreg. Некорректные настройки возвращают 422.",
+    description="Без тела запроса используется logreg. Возвращает accuracy, f1 и roc_auc. Успешные обучения записываются в историю. Некорректные настройки возвращают 422.",
     responses={
         404: error_docs("Файл датасета не найден"),
         422: error_docs("Некорректные настройки или датасет", {
@@ -198,10 +259,13 @@ def train_model(
         },
     ),
     rows: list[dict] = Depends(get_dataset),
+    _history: list[TrainingRecordChurn] = Depends(get_training_history),
 ) -> dict:
     config = config or TrainingConfigChurn()
     if not rows:
         raise ServiceError(422, "EMPTY_DATASET", "Датасет пуст")
+    started = perf_counter()
+    logger.info("training_started model_type=%s rows=%d", config.model_type, len(rows))
     try:
         pipeline, metrics = train_and_evaluate(rows, config)
     except ValueError as error:
@@ -214,14 +278,61 @@ def train_model(
         model_type=config.model_type,
         hyperparameters=pipeline.named_steps["classifier"].get_params(deep=False),
     )
-    try:
-        save_churn_model(bundle)
-    except Exception as error:
-        logging.getLogger(__name__).exception("Не удалось сохранить churn модель")
-        raise ServiceError(500, "MODEL_SAVE_ERROR", "Не удалось сохранить обученную модель") from error
-    app.state.model_bundle = bundle
-    app.state.model_load_error = None
+    with _training_save_lock:
+        # Check again after training, before replacing the current model.
+        get_training_history()
+        bundle.trained_at = datetime.now(timezone.utc)
+        record = TrainingRecordChurn(
+            timestamp=bundle.trained_at,
+            model_type=bundle.model_type,
+            hyperparameters=bundle.hyperparameters,
+            metrics=bundle.metrics,
+        )
+        try:
+            save_churn_model(bundle)
+        except Exception as error:
+            logging.getLogger(__name__).exception("Не удалось сохранить churn модель")
+            raise ServiceError(500, "MODEL_SAVE_ERROR", "Не удалось сохранить обученную модель") from error
+        app.state.model_bundle = bundle
+        app.state.model_load_error = None
+        try:
+            append_training_record(record)
+        except (OSError, ValueError) as error:
+            logging.getLogger(__name__).exception("Модель сохранена, но запись истории не удалась")
+            raise ServiceError(
+                500, "HISTORY_SAVE_ERROR",
+                "Модель обучена и сохранена, но историю записать не удалось",
+                {"model_saved": True},
+            ) from error
+    logger.info("training_completed model_type=%s duration_ms=%.2f metrics=%s", config.model_type, (perf_counter() - started) * 1000, metrics)
     return metrics
+
+
+@app.get(
+    "/model/metrics",
+    response_model=ModelMetricsResponseChurn,
+    summary="Метрики и история обучений churn",
+    description=(
+        "Последнее обучение и история от новых записей к старым. "
+        "model_type фильтрует и latest, и history, и total. "
+        "Если записей нет: latest=null, history=[], total=0."
+    ),
+)
+def model_metrics(
+    limit: int = Query(default=5, ge=1, le=100, description="Число последних записей"),
+    model_type: Literal["logreg", "random_forest"] | None = Query(default=None),
+    records: list[TrainingRecordChurn] = Depends(get_training_history),
+) -> ModelMetricsResponseChurn:
+    matching = sorted(
+        (record for record in records if model_type is None or record.model_type == model_type),
+        key=lambda record: record.timestamp,
+        reverse=True,
+    )
+    return ModelMetricsResponseChurn(
+        latest=matching[0] if matching else None,
+        history=matching[:limit],
+        total=len(matching),
+    )
 
 
 @app.get("/model/status")
